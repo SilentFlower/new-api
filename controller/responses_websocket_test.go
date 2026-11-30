@@ -835,8 +835,13 @@ func TestResponsesWebSocketRelaysControlEvents(t *testing.T) {
 		rejected       = `{"type":"response.interrupt.failed","stream_id":"lane","response_id":"first"}`
 		cancel         = `{"type":"response.cancel","event_id":"late-cancel","response_id":"first","stream_id":"lane"}`
 		rejectedCancel = `{"type":"error","status":400,"event_id":"late-cancel","response_id":"first","stream_id":"lane","error":{"type":"invalid_request_error","code":"response_not_active"}}`
+		delayedCancel  = `{"type":"error","status":400,"event_id":"late-cancel","error":{"type":"invalid_request_error","code":"response_not_active"}}`
+		secondCancel   = `{"type":"response.cancel","event_id":"other-cancel","response_id":"first","stream_id":"lane"}`
+		delayedSecond  = `{"type":"error","status":400,"event_id":"other-cancel","response_id":"first","stream_id":"lane","error":{"type":"invalid_request_error","code":"response_already_completed"}}`
 		nextCreate     = `{"type":"response.create","model":"ws-billing","stream_id":"lane","previous_response_id":"first","input":"next"}`
+		nextCreated    = `{"type":"response.created","stream_id":"lane","response":{"id":"second","status":"in_progress"}}`
 		nextCompleted  = `{"type":"response.completed","stream_id":"lane","response":{"id":"second","status":"completed","usage":{"input_tokens":1000,"output_tokens":10,"total_tokens":1010}}}`
+		nextError      = `{"type":"error","status":500,"event_id":"next-error","error":{"type":"server_error","code":"server_error"}}`
 	)
 	type exchange struct {
 		request string
@@ -846,6 +851,7 @@ func TestResponsesWebSocketRelaysControlEvents(t *testing.T) {
 		name             string
 		initialEvents    []string
 		controls         []exchange
+		nextEvents       []string
 		checkWrongTarget bool
 		quotas           []int
 	}{
@@ -859,11 +865,20 @@ func TestResponsesWebSocketRelaysControlEvents(t *testing.T) {
 			controls: []exchange{{interrupt, []string{rejected}}}, quotas: []int{1000, 1000}},
 		{name: "迟到的取消", initialEvents: []string{created, completed},
 			controls: []exchange{{cancel, []string{rejectedCancel}}}, quotas: []int{1000, 1000}},
+		{name: "旧取消回复晚于续轮请求", initialEvents: []string{created, completed},
+			controls:   []exchange{{request: cancel}, {request: secondCancel}},
+			nextEvents: []string{delayedCancel, nextCreated, delayedSecond, nextCompleted}, quotas: []int{1000, 1000}},
+		{name: "续轮的错误仍结束该轮", initialEvents: []string{created, completed},
+			controls: []exchange{{request: cancel}}, nextEvents: []string{nextCreated, nextError}, quotas: []int{1000}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			exchanges := []exchange{{create, tc.initialEvents}}
 			exchanges = append(exchanges, tc.controls...)
-			exchanges = append(exchanges, exchange{nextCreate, []string{nextCompleted}})
+			nextEvents := tc.nextEvents
+			if nextEvents == nil {
+				nextEvents = []string{nextCompleted}
+			}
+			exchanges = append(exchanges, exchange{nextCreate, nextEvents})
 			fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(ws *websocket.Conn, _ *http.Request) {
 				for _, step := range exchanges {
 					_, payload, err := ws.ReadMessage()

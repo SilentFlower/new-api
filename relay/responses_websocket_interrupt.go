@@ -1,8 +1,10 @@
 package relay
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
@@ -11,6 +13,12 @@ import (
 )
 
 const responsesWSEventTypeResponseInterrupt = "response.interrupt"
+
+// responsesWSLateCancelReplies 保存当前上游尚未回复的迟到取消事件 ID 摘要。
+type responsesWSLateCancelReplies [][sha256.Size]byte
+
+// 上游可能不回复迟到的取消，待归属记录沿用 Realtime 的八条上限。
+const maxResponsesWSLateCancelReplies = 8
 
 // handleResponsesWSControl 将控制事件交给当前轮，或交给仍连接着的上游。
 func (s *responsesWSSession) handleResponsesWSControl(event responsesWSCreateEvent, streamID string, message []byte) {
@@ -78,9 +86,36 @@ func (s *responsesWSSession) handleResponsesWSControl(event responsesWSCreateEve
 		s.sendError(event.EventID, streamID, newResponsesWSInvalidRequestError(err))
 		return
 	}
+	if event.Type == "response.cancel" && event.EventID != "" {
+		eventKey := sha256.Sum256([]byte(event.EventID))
+		s.connectionMu.Lock()
+		if len(s.lateCancelReplies) == maxResponsesWSLateCancelReplies {
+			s.connectionMu.Unlock()
+			s.sendError(event.EventID, streamID, newResponsesWSInvalidRequestError(errors.New("a response control event is already pending")))
+			return
+		}
+		// 先登记再写上游，避免回复先于登记被读到。
+		s.lateCancelReplies = append(s.lateCancelReplies, eventKey)
+		s.connectionMu.Unlock()
+	}
 	if err := s.writeTarget(websocket.TextMessage, message); err != nil {
 		s.shutdown(websocket.CloseInternalServerErr, "")
 	}
+}
+
+func (s *responsesWSSession) takeLateCancelReply(eventID string) bool {
+	if eventID == "" {
+		return false
+	}
+	eventKey := sha256.Sum256([]byte(eventID))
+	s.connectionMu.Lock()
+	defer s.connectionMu.Unlock()
+	index := slices.Index(s.lateCancelReplies, eventKey)
+	if index < 0 {
+		return false
+	}
+	s.lateCancelReplies = slices.Delete(s.lateCancelReplies, index, index+1)
+	return true
 }
 
 func (c responsesWSControl) validateInterruptTarget(responseID, streamID string) error {

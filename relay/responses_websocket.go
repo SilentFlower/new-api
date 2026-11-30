@@ -123,6 +123,9 @@ type responsesWSSession struct {
 	stateMu          sync.Mutex
 	current          *responsesWSCallState
 
+	// 由 connectionMu 保护，随物理上游连接清理。
+	lateCancelReplies responsesWSLateCancelReplies
+
 	// clientWriteBudget is guarded by clientWriteMu.
 	clientWriteBudget helper.StreamWriteBudget
 
@@ -586,6 +589,20 @@ func (s *responsesWSSession) readResponsesTurn(c *gin.Context, state *responsesW
 				ResponseID string `json:"response_id"`
 			}
 			decodeErr := common.Unmarshal(incoming.body, &event)
+			var rejection responsesWSErrorEvent
+			if decodeErr == nil && event.Type == "error" {
+				_ = common.Unmarshal(incoming.body, &rejection)
+				// 已发给同一上游的迟到取消，其回复在新一轮首帧和终态判定之前归属。
+				if (rejection.ResponseID == "" || rejection.ResponseID != responseID) &&
+					rejection.EventID != create.EventID &&
+					rejection.EventID != ojson.GetBytesNoCopy(sentControl, "event_id").Str &&
+					s.takeLateCancelReply(rejection.EventID) {
+					if err := s.writeClient(incoming.kind, incoming.body); err != nil {
+						s.shutdown(websocket.CloseInternalServerErr, "")
+					}
+					continue
+				}
+			}
 			sameStream := event.StreamID == "" || event.StreamID == create.StreamID
 			if decodeErr == nil && sameStream && s.lastResponseID != "" && ((event.Response != nil && event.Response.ID == s.lastResponseID) || (event.Type == "error" && event.ResponseID == s.lastResponseID)) {
 				continue
@@ -623,8 +640,6 @@ func (s *responsesWSSession) readResponsesTurn(c *gin.Context, state *responsesW
 					continue
 				}
 				if event.Type == "error" {
-					var rejection responsesWSErrorEvent
-					_ = common.Unmarshal(incoming.body, &rejection)
 					terminal, ambiguous, controlError := responsesWSErrorEndsRequest(rejection, create.StreamID, responseID, sentControl)
 					if !terminal {
 						// A stopped response sends nothing more before its error.
@@ -1024,6 +1039,9 @@ func (s *responsesWSSession) startTargetReader(target *websocket.Conn) {
 				s.shutdown(code, "upstream connection closed")
 				return
 			}
+			if ojson.GetBytesNoCopy(body, "type").Str == "error" {
+				s.takeLateCancelReply(ojson.GetBytesNoCopy(body, "event_id").Str)
+			}
 			if writeErr := s.writeClient(kind, body); writeErr != nil {
 				s.shutdown(websocket.CloseInternalServerErr, "")
 				return
@@ -1075,6 +1093,7 @@ func (s *responsesWSSession) retireTarget() {
 		close(s.targetDone)
 	}
 	s.target, s.unregister, s.targetDone, s.targetReaderDone = nil, nil, nil, nil
+	s.lateCancelReplies = nil
 	s.connectionMu.Unlock()
 	if unregister != nil {
 		unregister()
