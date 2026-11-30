@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -79,11 +80,12 @@ type responsesWSMessage struct {
 	err  error
 }
 
-// responsesWSControl is a client control event (response.cancel) whose
-// envelope the read loop already parsed.
+// responsesWSControl 保存客户端控制事件及轮次接收回执。
 type responsesWSControl struct {
-	body              []byte
-	eventID, streamID string
+	body                []byte
+	eventID, streamID   string
+	interruptResponseID string
+	received            chan struct{}
 }
 
 // Only the request worker reads or changes billing state. Socket readers pass
@@ -93,6 +95,8 @@ type responsesWSCallState struct {
 	controls chan responsesWSControl
 	done     chan struct{}
 	terminal *responsesWSMessage
+	// 本轮写出生成请求后发布目标连接的退出信号，换渠时解除控制帧交接等待。
+	upstreamDone atomic.Pointer[chan struct{}]
 	// A nonzero closeCode ends the connection after this request.
 	closeCode   int
 	closeReason string
@@ -122,9 +126,12 @@ type responsesWSSession struct {
 	// clientWriteBudget is guarded by clientWriteMu.
 	clientWriteBudget helper.StreamWriteBudget
 
+	// 轮次释放后，客户端读循环可用上一轮的响应标识定位迟到的中断。
+	lastResponseID       string
+	lastResponseStreamID string
+
 	// These fields belong to the serial request worker and describe the actual
 	// established connection. Per-request token/user data is never stored here.
-	lastResponseID  string
 	lockedModel     string
 	lockedChannelID int
 	lockedGroup     string
@@ -134,6 +141,11 @@ type responsesWSSession struct {
 	lockedRoute     dto.AdvancedCustomRoute
 }
 
+// ResponsesWebSocketHelper 在已建立的连接上接收请求并转发 Responses 事件。
+// @param c 原始 WebSocket 请求的上下文。
+// @param client 已升级的客户端连接。
+// @param runner 执行每轮生成请求的中间件和处理函数。
+// @return 需要调用方回传的网关错误，正常结束时为 nil。
 func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn, runner ResponsesWSRequestRunner) *types.NewAPIError {
 	ctx, cancel := context.WithCancel(c.Request.Context())
 	s := &responsesWSSession{ctx: ctx, cancel: cancel, client: client, runner: runner,
@@ -184,21 +196,7 @@ func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn, runner Res
 			continue
 		}
 		if eventType != responsesWSEventTypeResponseCreate {
-			// Controls are owned by the active request too. In particular a cancel
-			// arriving during authentication must not precede its upstream create.
-			state := s.getCurrent()
-			if eventType != "response.cancel" || state == nil {
-				s.sendError(envelope.EventID, streamID, newResponsesWSInvalidRequestError(fmt.Errorf("unsupported websocket event %q", eventType)))
-				continue
-			}
-			select {
-			case state.controls <- responsesWSControl{body: message, eventID: envelope.EventID, streamID: streamID}:
-			case <-state.done:
-			case <-s.ctx.Done():
-				return nil
-			default:
-				s.sendError(envelope.EventID, streamID, newResponsesWSInvalidRequestError(errors.New("a response control event is already pending")))
-			}
+			s.handleResponsesWSControl(envelope, streamID, message)
 			continue
 		}
 		state := &responsesWSCallState{inbox: make(chan responsesWSMessage), controls: make(chan responsesWSControl, 1), done: make(chan struct{})}
@@ -438,11 +436,16 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				state.closeCode = websocket.CloseInternalServerErr
 				return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
 			}
+			s.connectionMu.Lock()
+			upstreamDone := s.targetDone
+			s.connectionMu.Unlock()
+			state.upstreamDone.Store(&upstreamDone)
 			var retryable bool
 			apiErr, stopErr, retryable = s.readResponsesTurn(c, state, create, info, guard, remaining)
 			if !retryable {
 				return apiErr
 			}
+			state.upstreamDone.Store(nil)
 			s.retireTarget()
 		}
 		info.LastError = apiErr
@@ -571,6 +574,9 @@ func (s *responsesWSSession) readResponsesTurn(c *gin.Context, state *responsesW
 				finishSocket()
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, incoming.err)
 				state.closeCode, state.closeReason = websocket.CloseInternalServerErr, "upstream connection closed"
+				if websocket.IsCloseError(incoming.err, websocket.CloseMessageTooBig) {
+					state.closeCode = websocket.CloseMessageTooBig
+				}
 				settle(false)
 				return nil, stopErr, false
 			}
@@ -596,11 +602,20 @@ func (s *responsesWSSession) readResponsesTurn(c *gin.Context, state *responsesW
 					}
 				}
 			}
-			first = false
-			info.SetFirstResponseTime()
-			if decodeErr != nil {
+			interruptAck := decodeErr == nil && (event.Type == "response.interrupt.accepted" || event.Type == "response.interrupt.failed")
+			// 上一轮的确认可能在新一轮到达，不能改变新一轮的首帧和终态归属。
+			if !interruptAck {
+				first = false
+				info.SetFirstResponseTime()
+			}
+			switch {
+			case decodeErr != nil:
 				info.StreamStatus.RecordError("invalid upstream websocket event")
-			} else {
+			case interruptAck:
+				if sameStream && responsesWSInterruptAcknowledges(sentControl, event.ResponseID) {
+					sentControl = nil
+				}
+			default:
 				if event.Type != "error" && event.StreamID != "" && event.StreamID != create.StreamID {
 					if err := s.writeClient(incoming.kind, incoming.body); err != nil {
 						s.shutdown(websocket.CloseInternalServerErr, "")
@@ -643,7 +658,7 @@ func (s *responsesWSSession) readResponsesTurn(c *gin.Context, state *responsesW
 							accumulator.Observe(&event.ResponsesStreamResponse, incoming.body)
 						}
 						info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
-						s.lastResponseID = responseID
+						s.lastResponseID, s.lastResponseStreamID = responseID, create.StreamID
 						state.terminal = terminalOf(incoming)
 						if ambiguous {
 							state.closeCode = websocket.CloseInternalServerErr
@@ -681,8 +696,8 @@ func (s *responsesWSSession) readResponsesTurn(c *gin.Context, state *responsesW
 			}
 			switch event.Type {
 			case "response.completed", "response.done", "response.incomplete", "response.failed", "response.cancelled", "response.canceled", "response.error":
-				if event.Response != nil {
-					s.lastResponseID = event.Response.ID
+				if event.Response != nil || responseID != "" {
+					s.lastResponseID, s.lastResponseStreamID = responseID, create.StreamID
 				}
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 				state.terminal = terminalOf(incoming)
@@ -722,6 +737,13 @@ func (s *responsesWSSession) readResponsesTurn(c *gin.Context, state *responsesW
 				sentControl = body
 			}
 		case control := <-state.controls:
+			if control.received != nil {
+				close(control.received)
+			}
+			if err := control.validateInterruptTarget(responseID, create.StreamID); err != nil {
+				s.sendError(control.eventID, control.streamID, newResponsesWSInvalidRequestError(err))
+				continue
+			}
 			if stopErr != nil {
 				// The response is already ending.
 				continue
@@ -995,7 +1017,8 @@ func (s *responsesWSSession) startTargetReader(target *websocket.Conn) {
 			if err != nil {
 				code := websocket.CloseInternalServerErr
 				var closed *websocket.CloseError
-				if errors.As(err, &closed) && (closed.Code == websocket.CloseNormalClosure || closed.Code == websocket.CloseGoingAway || (closed.Code >= 3000 && closed.Code < 5000)) {
+				if errors.As(err, &closed) && (closed.Code == websocket.CloseNormalClosure || closed.Code == websocket.CloseGoingAway ||
+					closed.Code == websocket.CloseMessageTooBig || (closed.Code >= 3000 && closed.Code < 5000)) {
 					code = closed.Code
 				}
 				s.shutdown(code, "upstream connection closed")
@@ -1063,7 +1086,8 @@ func (s *responsesWSSession) retireTarget() {
 	if readerDone != nil {
 		<-readerDone
 	}
-	s.lockedModel, s.lockedGroup, s.lockedKey, s.lastResponseID = "", "", "", ""
+	s.lastResponseID, s.lastResponseStreamID = "", ""
+	s.lockedModel, s.lockedGroup, s.lockedKey = "", "", ""
 	s.lockedChannelID, s.lockedKeyIndex, s.lockedContext = 0, 0, nil
 }
 

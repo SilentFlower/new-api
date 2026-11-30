@@ -644,6 +644,40 @@ func TestResponsesWSMessageSizeLimit(t *testing.T) {
 	assert.False(t, admitted.Load())
 }
 
+// TestResponsesWebSocketDisconnectWhilePreparingAfterCancel 验证排队取消后仍会及时传播客户端断开。
+// @param t 测试上下文。
+func TestResponsesWebSocketDisconnectWhilePreparingAfterCancel(t *testing.T) {
+	client, server, cleanup := newTestWebSocketPair(t)
+	defer cleanup()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil).WithContext(ctx)
+	started := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ResponsesWebSocketHelper(c, server, func(req *http.Request, _ string, _ func(*gin.Context) *types.NewAPIError) *types.NewAPIError {
+			close(started)
+			<-req.Context().Done()
+			return nil
+		})
+	}()
+	require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"test"}`)))
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("请求准备阶段未开始")
+	}
+	require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.cancel"}`)))
+	require.NoError(t, client.Close())
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("排队取消后，客户端断开未传递到请求上下文")
+	}
+}
+
 func TestResponsesWSShutdownInterruptsBusyWriter(t *testing.T) {
 	client, server, cleanupClient := newTestWebSocketPair(t)
 	defer cleanupClient()

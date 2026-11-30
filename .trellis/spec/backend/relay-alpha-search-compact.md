@@ -150,7 +150,7 @@ for key, values := range c.Request.URL.Query() {
 
 ### 1. Scope / Trigger
 
-- Trigger：修改 `POST /v1/responses/compact`、`POST /v1/responses`、`GET /v1/responses`、管理端 Compact 渠道测试，或修改 Compact 检测、渠道选择、渠道 `setting`、HTTP 同渠道额度降级、HTTP/WS 原始透传、usage 结算、重试、亲和性和审计日志。
+- Trigger：修改 `POST /v1/responses/compact`、`POST /v1/responses`、`GET /v1/responses`、管理端 Compact 渠道测试，或修改 Compact 检测、渠道选择、渠道 `setting`、HTTP 同渠道额度降级、HTTP/WS 原始透传、WS 控制事件与关闭码、usage 结算、重试、亲和性和审计日志。
 - new-api 只承接 Compact 协议透传、渠道能力门禁和基础模型计费；sub2api 负责历史 body bridge 的协议提升与 SSE 合成。
 - build 分支实现必须遵循 `../guides/build-upstream-friendly-customization.md`：核心逻辑放在独立新文件，原有 Relay、WebSocket 和前端大表单只保留最薄分派或挂载。
 
@@ -182,6 +182,12 @@ func ResponsesWebSocketChannelSupportsModel(channel *model.Channel, modelName st
 
 func normalizeResponsesCompactChannelTestModel(modelName, endpointType string) string
 func testResponsesCompactPassthroughChannel(c *gin.Context, channel *model.Channel, testUserID int, startedAt time.Time, info *relaycommon.RelayInfo, request dto.Request) testResult
+```
+
+Codex 在原生 Responses WebSocket 上发送如下中断请求。
+
+```json
+{"type":"response.interrupt","response_id":"resp_1","mode":"discard_partial_items"}
 ```
 
 前端表单字段与存储 JSON 键必须完全一致：
@@ -232,7 +238,10 @@ responses_compact_passthrough_enabled: boolean
 
 - 路由先读取首个 `response.create`，再校验基础 model 权限和选择渠道；同一连接只允许一个 active turn，后续 turn 优先复用当前渠道，并重新校验模型与分组资格。
 - 新连接和复用连接遵循同一轮次重试规则。完整输入的首帧明确报告可重试的业务错误时，按当前亲和性、指定渠道和重试次数决定是否换渠。重试复用同一笔预扣，成功日志记在最终渠道。
-- 收到可交付帧、取消、带上游用量或输出的失败帧，或携带 `previous_response_id` 时，保留当前轮次结果。发送后直接断线时关闭客户端连接，关闭码为 1011。
+- 收到可交付帧、取消、带上游用量或输出的失败帧，或携带 `previous_response_id` 时，保留当前轮次结果。发送后直接断线时关闭客户端连接，关闭码为 1011。上游显式发送报文过大关闭码 `1009` 时，活动轮和空闲连接都把该码传给客户端。
+- `response.interrupt` 的字符串 `response_id` 要与当前轮匹配。空闲连接可接受该物理上游最后一轮的 ID。有 `stream_id` 时也需匹配。保留原始 `mode` 及扩展字段。已有上游的空闲连接可将迟到的 `response.cancel` 原样交给该上游。
+- 请求准备期间，控制事件入队后继续读客户端，以便及时传播断开。写出生成请求后才等待轮次接手控制帧。轮次先结束时，尚未接收的控制帧走空闲连接路径。旧上游退出后解除换渠前的交接等待。
+- 上游的 `response.interrupt.accepted` 和 `response.interrupt.failed` 原样返回。确认只处理匹配的控制事件，生成终态仍负责结算和释放并发。使用无缓冲交接保证终态后的确认或连接元数据按序交付。迟到的确认不参与下一轮首响应和终态判定。
 - 失败轮次的退款须在向客户端发终态前对下一轮鉴权和预扣可见。内部 POST 已移除握手头，计费会话使用实际客户端连接识别 WS。并发鉴权在预扣期间标记耗尽的有效 Key，退款转正时恢复可用。管理员停用及到期的 Key 继续拒绝请求。
 - 当前渠道失去资格时，先关闭旧上游并释放尚持有的请求租约。没有 `previous_response_id` 的完整请求复用首轮选渠与 connector，在同一客户端连接上切换上游；Token 权限、指定渠道、亲和性、Compact 能力与预算检查继续生效。
 - 带非空 `previous_response_id` 的增量不得跨渠道转发或删 ID 后当作完整请求发送；返回 `400 previous_response_not_found`、`error.param=previous_response_id` 并关闭连接，由客户端重连后携带完整历史重试。此拒绝发生在本轮预扣与上游发送前。
@@ -281,6 +290,9 @@ responses_compact_passthrough_enabled: boolean
 | 普通或 Compact WS 首个响应为 `response.created` | 建立本轮首响应，后续增量和完成事件不覆盖 |
 | 同一 WS 连接开始下一轮 | 重新建立未观测状态，使用本轮起点与首次响应 |
 | 上游仅有 Ping/Pong 或尚无响应 | 保留未知首响应，不能记为模型输出 |
+| WS 中断缺少有效响应 ID、目标不匹配或控制帧没有可用上游 | 本地 `400 invalid_request`，封套保留请求的 `event_id` 和 `stream_id` |
+| WS 请求准备期间排队取消后客户端断开 | 读循环收到断开并取消该会话的请求上下文 |
+| WS 上游在活动轮或空闲时显式发送关闭码 `1009` | 客户端收到 `1009`，活动轮按失败路径释放租约并退回预扣 |
 | HTTP 分发无效请求、Token 权限拒绝、禁用指定渠道或 context 初始化失败 | 保持对应 HTTP 状态，`error.code` 为空 |
 | HTTP 分发无可用渠道 | `503` 且 `error.code=model_not_found` |
 | Compact 渠道测试传入基础模型 | 不追加后缀，按基础模型查价并原生发送 |
@@ -298,6 +310,7 @@ responses_compact_passthrough_enabled: boolean
 - Good：WS 亲和性命中一个不支持 `/v1/responses` 的 Advanced Custom 渠道；独立选渠逻辑清理失效亲和性，并回落到支持基础模型的普通渠道。
 - Good：管理端用基础模型测试 OpenAI、Codex 或 Advanced Custom 原生 Compact route；即使渠道配置模型映射和 Param Override，上游仍收到基础模型合成 body。
 - Good：普通 WS 请求起点为两秒前，收到 `response.created` 后日志 `frt` 至少为 2000 毫秒；后续正文和完成事件不改变该值。
+- Good：客户端收到 `response.completed`，随后收到相同响应的 `response.interrupt.accepted`，再使用原连接发送下一轮。
 - Base：旧渠道没有新字段；开关默认为 false，普通 Responses 不受影响。
 - Base：HTTP Compact 未触发额度降级；`RoutingModel()` 回退客户端基础模型，请求、计费和预算归属保持既有行为。
 - Base：完整 usage 的三个 token 字段显式为零；视为结构合法并按零实际额度结算，不能误判为字段缺失。
@@ -310,6 +323,7 @@ responses_compact_passthrough_enabled: boolean
 - Bad：为了让 WS 复用 HTTP 选渠而把 `Distribute` 主体抽成通用 helper，导致上游核心文件被大面积重排。
 - Bad：completed 缺 usage 时按本地 tokenizer 估算收费，或补零 usage 后记录为正常成功计费。
 - Bad：生产 Compact 已走原始透传，但管理端渠道测试仍追加后缀并调用 converter，导致测试结果与真实请求语义相反。
+- Bad：在请求准备期间等 worker 接收控制帧会阻塞客户端读循环。此时入队便返回读循环，客户端断开可立即传播。
 
 ### 6. Tests Required
 
@@ -319,6 +333,7 @@ responses_compact_passthrough_enabled: boolean
 - HTTP：使用真实 `httptest` 上游断言 OpenAI/Codex 路径矩阵、原始 body、Channel Authorization、客户端 Cookie/Authorization 过滤、JSON/SSE 原始响应和安全响应头。
 - usage：覆盖完整非零、完整显式零、缺失/null、不完整、负数、超过 `common.MaxQuota`、总数不一致、失败终态和不完整流；断言只结算一次或退款。
 - WebSocket：用平铺与包装帧逐字节比对上游请求。验证仅够一轮时失败后立即续轮、首帧过载换渠、歧义断线的备用调用为零以及最终渠道只结算一次。覆盖原始 frame、基础模型计费、开关关闭不 failover、多 turn 普通/Compact 交替、completed 非法 usage 退款、失败/取消/断连退款。
+- WebSocket 控制与关闭：`TestResponsesWebSocketRelaysControlEvents` 覆盖两种确认顺序、迟到的取消和中断、原连接续轮及账务。`TestResponsesWebSocketReusesConnectionAndSettlesEachRequest` 检查终态后元数据。`TestResponsesWebSocketDisconnectWhilePreparingAfterCancel` 检查排队取消后的断连传播。`TestResponsesWebSocketCloseCodes` 断言活动、空闲和普通断线中的真实关闭码。
 - WebSocket 首响应：使用 `GenRelayInfoResponses` 等生产入口初始化夹具，避免手写 RelayInfo 遗漏私有首次标记；覆盖 `response.created`、后续帧不覆盖、逐轮重建、仅 Ping/Pong 和真实连接每轮消费日志。对应 `TestResponsesWebSocketFirstResponseTiming*` 与 `TestProxyResponsesWebSocketSupportsOrdinaryCompactAndOrdinaryTurns`。
 - WebSocket 选渠：覆盖 Token 权限、指定渠道启用/禁用、亲和性命中、亲和性失效清理、auto group、随机选渠的 Advanced Custom path/model 过滤、context 初始化和后续 turn 当前渠道能力。
 - WebSocket 变更恢复：在缓存开启和关闭时覆盖完整请求重选、增量恢复后完整重放、无可用替代渠道、Token 权限拒绝；使用共享父并发上限验证先释放旧租约，再获取新租约，并核对实际转发历史与逐轮消费日志归属。

@@ -35,6 +35,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"gorm.io/gorm"
 )
 
@@ -534,7 +535,10 @@ func assertResponsesWSAccounting(t *testing.T, fixture *responsesWSBillingTest, 
 	assert.Equal(t, charged, fixture.user.UsedQuota)
 }
 
+// TestResponsesWebSocketReusesConnectionAndSettlesEachRequest 验证终态后的元数据及同连接续轮。
+// @param t 测试上下文。
 func TestResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T) {
+	const rateLimits = `{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":25}}}`
 	type upstreamRequest struct {
 		Authorization      string
 		Type               string `json:"type"`
@@ -565,6 +569,9 @@ func TestResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T) {
 			if !assert.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(terminal))) {
 				return
 			}
+			if index == 1 && !assert.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(rateLimits))) {
+				return
+			}
 		}
 	})
 	client, user, token := fixture.client, fixture.user, fixture.token
@@ -591,6 +598,9 @@ func TestResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T) {
 		assert.Equal(t, "gpt-4o", observed.Model)
 		assert.Equal(t, "response.create", observed.Type)
 		if index == 0 {
+			_, metadata, err := client.ReadMessage()
+			require.NoError(t, err)
+			assert.Equal(t, rateLimits, string(metadata))
 			assert.Empty(t, observed.PreviousResponseID)
 			assert.Equal(t, "default", observed.ServiceTier)
 		} else {
@@ -810,6 +820,100 @@ func TestResponsesWebSocketCancelErrorDoesNotFinishActiveRequest(t *testing.T) {
 	assert.Equal(t, "response.completed", readResponsesWSTestEvent(t, fixture.client)["type"])
 	fixture.closeAndWait(t)
 	assertResponsesWSAccounting(t, fixture, []int{1000})
+}
+
+// TestResponsesWebSocketRelaysControlEvents 验证控制帧、终态顺序及同连接续轮的账务结果。
+// @param t 测试上下文。
+func TestResponsesWebSocketRelaysControlEvents(t *testing.T) {
+	const (
+		create         = `{"type":"response.create","model":"ws-billing","stream_id":"lane","input":"first"}`
+		created        = `{"type":"response.created","stream_id":"lane","response":{"id":"first","status":"in_progress"}}`
+		completed      = `{"type":"response.completed","stream_id":"lane","response":{"id":"first","status":"completed","usage":{"input_tokens":1000,"output_tokens":10,"total_tokens":1010}}}`
+		cancelled      = `{"type":"response.cancelled","stream_id":"lane","response":{"id":"first","status":"cancelled"}}`
+		interrupt      = `{"type":"response.interrupt","response_id":"first","mode":"discard_partial_items","extension":false}`
+		accepted       = `{"type":"response.interrupt.accepted","stream_id":"lane","response_id":"first"}`
+		rejected       = `{"type":"response.interrupt.failed","stream_id":"lane","response_id":"first"}`
+		cancel         = `{"type":"response.cancel","event_id":"late-cancel","response_id":"first","stream_id":"lane"}`
+		rejectedCancel = `{"type":"error","status":400,"event_id":"late-cancel","response_id":"first","stream_id":"lane","error":{"type":"invalid_request_error","code":"response_not_active"}}`
+		nextCreate     = `{"type":"response.create","model":"ws-billing","stream_id":"lane","previous_response_id":"first","input":"next"}`
+		nextCompleted  = `{"type":"response.completed","stream_id":"lane","response":{"id":"second","status":"completed","usage":{"input_tokens":1000,"output_tokens":10,"total_tokens":1010}}}`
+	)
+	type exchange struct {
+		request string
+		events  []string
+	}
+	for _, tc := range []struct {
+		name             string
+		initialEvents    []string
+		controls         []exchange
+		checkWrongTarget bool
+		quotas           []int
+	}{
+		{name: "确认早于终态", initialEvents: []string{created}, checkWrongTarget: true,
+			controls: []exchange{{interrupt, []string{accepted, completed}}}, quotas: []int{1000, 1000}},
+		{name: "终态早于确认", initialEvents: []string{created},
+			controls: []exchange{{interrupt, []string{completed, accepted}}}, quotas: []int{1000, 1000}},
+		{name: "上游拒绝后可再次中断", initialEvents: []string{created},
+			controls: []exchange{{interrupt, []string{rejected}}, {interrupt, []string{accepted, cancelled}}}, quotas: []int{1000}},
+		{name: "迟到的中断", initialEvents: []string{created, completed},
+			controls: []exchange{{interrupt, []string{rejected}}}, quotas: []int{1000, 1000}},
+		{name: "迟到的取消", initialEvents: []string{created, completed},
+			controls: []exchange{{cancel, []string{rejectedCancel}}}, quotas: []int{1000, 1000}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exchanges := []exchange{{create, tc.initialEvents}}
+			exchanges = append(exchanges, tc.controls...)
+			exchanges = append(exchanges, exchange{nextCreate, []string{nextCompleted}})
+			fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(ws *websocket.Conn, _ *http.Request) {
+				for _, step := range exchanges {
+					_, payload, err := ws.ReadMessage()
+					if !assert.NoError(t, err) {
+						return
+					}
+					switch step.request {
+					case create:
+						assert.Equal(t, "response.create", gjson.GetBytes(payload, "type").String())
+					case nextCreate:
+						assert.Equal(t, "response.create", gjson.GetBytes(payload, "type").String())
+						assert.Equal(t, "first", gjson.GetBytes(payload, "previous_response_id").String())
+					default:
+						if !assert.Equal(t, step.request, string(payload)) {
+							return
+						}
+					}
+					for _, event := range step.events {
+						if !assert.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(event))) {
+							return
+						}
+					}
+				}
+				_, _, _ = ws.ReadMessage()
+			})
+			for index, step := range exchanges {
+				if index == 1 && tc.checkWrongTarget {
+					for _, invalid := range []string{
+						`{"type":"response.interrupt","event_id":"wrong-target","response_id":"other","stream_id":"lane","mode":"discard_partial_items"}`,
+						`{"type":"response.interrupt","event_id":"wrong-target","response_id":"first","stream_id":"other","mode":"discard_partial_items"}`,
+					} {
+						require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(invalid)))
+						event := readResponsesWSTestEvent(t, fixture.client)
+						assert.Equal(t, float64(http.StatusBadRequest), event["status"])
+						assert.Equal(t, "wrong-target", event["event_id"])
+					}
+				}
+				require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(step.request)))
+				for _, event := range step.events {
+					require.NoError(t, fixture.client.SetReadDeadline(time.Now().Add(3*time.Second)))
+					_, payload, err := fixture.client.ReadMessage()
+					require.NoError(t, err)
+					require.Equal(t, event, string(payload))
+				}
+			}
+			fixture.closeAndWait(t)
+			assert.Equal(t, int32(1), fixture.connections.Load())
+			assertResponsesWSAccounting(t, fixture, tc.quotas)
+		})
+	}
 }
 
 func TestResponsesWebSocketInitialUpstreamRejectionRefundsReservation(t *testing.T) {
@@ -1131,9 +1235,8 @@ func TestResponsesWebSocketAmbiguousControlErrorClosesAndSettlesOnce(t *testing.
 	assertResponsesWSAccounting(t, fixture, nil)
 }
 
-// Every way a session ends sends the client a close frame whose code says
-// why. A dropped socket would read as a synthetic 1006 close error, so a
-// received 1000, 1001, 1008 or 1011 proves the gateway sent the frame.
+// TestResponsesWebSocketCloseCodes 验证网关将上游及本地的关闭原因传达给客户端。
+// @param t 测试上下文。
 func TestResponsesWebSocketCloseCodes(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	const (
@@ -1157,7 +1260,9 @@ func TestResponsesWebSocketCloseCodes(t *testing.T) {
 	}{
 		{name: "upstream closes after completion", events: []string{completed}, upstreamClose: websocket.CloseNormalClosure, code: websocket.CloseNormalClosure, reason: "upstream connection closed"},
 		{name: "idle upstream goes away", events: []string{completed}, waitClient: true, upstreamClose: websocket.CloseGoingAway, code: websocket.CloseGoingAway, reason: "upstream connection closed"},
+		{name: "idle upstream sends message too big", events: []string{completed}, waitClient: true, upstreamClose: websocket.CloseMessageTooBig, code: websocket.CloseMessageTooBig, reason: "upstream connection closed"},
 		{name: "idle upstream drops", events: []string{completed}, waitClient: true, drop: true, code: websocket.CloseInternalServerErr, reason: "upstream connection closed"},
+		{name: "upstream rejects an oversized request before sending a response", upstreamClose: websocket.CloseMessageTooBig, code: websocket.CloseMessageTooBig, reason: "upstream connection closed"},
 		// A normal upstream close still truncates the active response.
 		{name: "upstream closes mid-response", events: []string{created, delta}, upstreamClose: websocket.CloseNormalClosure, code: websocket.CloseInternalServerErr, reason: "upstream connection closed"},
 		{name: "upstream drops mid-response", events: []string{created, delta}, drop: true, code: websocket.CloseInternalServerErr, reason: "upstream connection closed"},
