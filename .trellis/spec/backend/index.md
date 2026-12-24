@@ -25,6 +25,7 @@
 | [Relay Responses WebSocket 生命周期与首帧配置契约](./relay-responses-websocket.md) | WS 选渠隔离、多轮复用、控制事件/关闭码、`frt` 计时与首帧超时配置 |
 | [Relay WebSearch 模拟契约](./relay-websearch-emulation.md) | Claude/Chat 纯 WebSearch 渠道模拟、Tavily/AnySearch、密钥脱敏与单次计费 |
 | [Claude Messages 转 Gemini 缓存前缀契约](./relay-claude-gemini-cache-prefix.md) | Claude 转 Gemini 的系统文本合并、Hook 与 Read 截断提示归位 |
+| [Anthropic 渠道客户端工具过滤契约](./relay-anthropic-tool-filtering.md) | 参数覆盖、按工具名清理、生成与计数入口、透传和缓存断点边界 |
 | [Relay 计费模型快照与阶梯预扣契约](./relay-billing-model.md) | 映射后上游计费模型冻结、重试清理、阶梯预扣倍率与 WS 退款 |
 | [Relay 零额结算契约](./relay-zero-billing-settlement.md) | 流式 `client_gone` 本地估算与 Flower2API 本地进度标签零额结算 |
 | [百炼决策插件同步输入用量结算契约](./task-plugin-bailian-decision.md) | `bailian-decision` 原生协议、同步交付与输入 Token 结算 |
