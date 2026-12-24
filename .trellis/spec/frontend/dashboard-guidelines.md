@@ -1,6 +1,6 @@
 # 数据看板规范
 
-> `web/default/src/features/dashboard/` 的筛选与图表实现契约。
+> `web/src/features/dashboard/` 的筛选与图表实现契约。
 
 ## 适用范围
 

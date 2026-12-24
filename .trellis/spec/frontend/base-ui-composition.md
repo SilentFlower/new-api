@@ -1,6 +1,6 @@
 # Base UI 组件组合规范
 
-> 适用于 `web/default/` 中基于 Base UI 封装的菜单、选择器、Dialog、Sheet、Drawer 等交互组件。
+> 适用于 `web/` 中基于 Base UI 封装的菜单、选择器、Dialog、Sheet、Drawer 等交互组件。
 
 ## 1. Scope / Trigger
 

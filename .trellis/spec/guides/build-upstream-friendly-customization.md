@@ -119,7 +119,7 @@ build 分支定制下，复用优先级如下：
 
 - [ ] 下次合并上游升级分支时，确认目标提交包含 `v1.0.0-rc.42` 的 TokenKit 长片段分段计数，并检查合并后的预扣费确实走该路径。完整引入 TokenKit 时核对 Go 1.26 工具链、镜像构建，以及 GPT 模型编码和媒体估算口径。[TokenKit 提交](https://github.com/QuantumNous/new-api/commit/bb28f2ccad3f6286a9dc4a0ad9e20f571f57533b)
 - [ ] 用同一批脱敏的长输入与并发配置对比分词 CPU、预扣延迟及分段边界的计数差异。分别记录容器 CPU 和虚拟机 `steal`，让两次结果可以对照。
-- [ ] 回归完整 `usage` 的结算、缺失 `usage` 的输入兜底，以及流式 `client_gone` 的零额结算和审计。上游 Responses 断流修复仍依赖 `GetEstimatePromptTokens()`，合并时核对本地[流式计费契约](../backend/relay-billing-model.md#场景流式-client_gone-本地估算-usage-零额结算)。验证通过后，在升级记录中明确是否恢复生产 `CountToken=true` 及回滚方式。[Responses 断流计费修复 #7427](https://github.com/QuantumNous/new-api/pull/7427)
+- [ ] 回归完整 `usage` 的结算、缺失 `usage` 的输入兜底，以及流式 `client_gone` 的零额结算和审计。上游 Responses 断流修复仍依赖 `GetEstimatePromptTokens()`，合并时核对本地[流式计费契约](../backend/relay-zero-billing-settlement.md)。验证通过后，在升级记录中明确是否恢复生产 `CountToken=true` 及回滚方式。[Responses 断流计费修复 #7427](https://github.com/QuantumNous/new-api/pull/7427)
 
 ## Good / Base / Bad
 
