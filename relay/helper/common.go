@@ -296,13 +296,22 @@ func Done(c *gin.Context) {
 	_ = StringData(c, "[DONE]")
 }
 
-func WssString(c *gin.Context, ws *websocket.Conn, str string) error {
+// WssMessage 按指定 WebSocket 帧类型向连接写入原始载荷（支持文本帧与二进制帧）。
+// @param c 当前 Gin 请求上下文，用于错误日志记录。
+// @param ws 目标 WebSocket 连接。
+// @param messageType WebSocket 帧类型（如 websocket.TextMessage 或 websocket.BinaryMessage）。
+// @param data 待发送的原始字节载荷。
+// @return 写入失败或连接为空时返回错误。
+func WssMessage(c *gin.Context, ws *websocket.Conn, messageType int, data []byte) error {
 	if ws == nil {
 		logger.LogError(c, common.LogText("websocket connection is nil"))
 		return errors.New("websocket connection is nil")
 	}
-	//common.LogInfo(c, fmt.Sprintf("sending message: %s", str))
-	return ws.WriteMessage(1, []byte(str))
+	return ws.WriteMessage(messageType, data)
+}
+
+func WssString(c *gin.Context, ws *websocket.Conn, str string) error {
+	return WssMessage(c, ws, websocket.TextMessage, []byte(str))
 }
 
 func WssObject(c *gin.Context, ws *websocket.Conn, object any) error {

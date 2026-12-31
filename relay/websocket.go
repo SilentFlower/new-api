@@ -7,6 +7,7 @@ import (
 
 	"github.com/QuantumNous/new-api/pkg/wsmanager"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -16,7 +17,14 @@ import (
 )
 
 func WssHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
-	info.InitChannelMeta(c)
+	// 若主流程已执行 PrepareRequestForSelectedChannel，则跳过重复 InitChannelMeta，
+	// 避免把已完成的渠道模型映射（UpstreamModelName / IsModelMapped）覆盖回原始模型名。
+	if !isRequestPreparationComplete(c) {
+		info.InitChannelMeta(c)
+		if err := helper.ModelMappedHelper(c, info, info.Request); err != nil {
+			return types.NewError(err, types.ErrorCodeChannelModelMappedError, types.ErrOptionWithSkipRetry())
+		}
+	}
 
 	adaptor := GetAdaptor(info.ApiType)
 	if adaptor == nil {

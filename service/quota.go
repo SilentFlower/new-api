@@ -3,17 +3,17 @@ package service
 import (
 	"errors"
 	"fmt"
-	"strings"
+	"net/http"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
 
@@ -85,41 +85,76 @@ func calculateAudioQuota(info QuotaInfo) (int, *common.QuotaClamp) {
 	return common.QuotaFromDecimalChecked(quota)
 }
 
-// PreWssConsumeQuota charges the usage of one Realtime response and returns
-// the quota it charged.
-func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.RealtimeUsage) (int, error) {
-	if relayInfo.UsePrice {
+func sanitizeRealtimeUsage(usage *dto.RealtimeUsage) dto.RealtimeUsage {
+	if usage == nil {
+		return dto.RealtimeUsage{}
+	}
+	sanitized := dto.RealtimeUsage{
+		TotalTokens:  max(usage.TotalTokens, 0),
+		InputTokens:  max(usage.InputTokens, 0),
+		OutputTokens: max(usage.OutputTokens, 0),
+		InputTokenDetails: dto.InputTokenDetails{
+			CachedTokens:             max(usage.InputTokenDetails.CachedTokens, 0),
+			CachedCreationTokens:     max(usage.InputTokenDetails.CachedCreationTokens, 0),
+			CacheWriteTokens:         max(usage.InputTokenDetails.CacheWriteTokens, 0),
+			TextTokens:               max(usage.InputTokenDetails.TextTokens, 0),
+			AudioTokens:              max(usage.InputTokenDetails.AudioTokens, 0),
+			ImageTokens:              max(usage.InputTokenDetails.ImageTokens, 0),
+			CacheCreationInputTokens: max(usage.InputTokenDetails.CacheCreationInputTokens, 0),
+		},
+		OutputTokenDetails: dto.OutputTokenDetails{
+			TextTokens:      max(usage.OutputTokenDetails.TextTokens, 0),
+			AudioTokens:     max(usage.OutputTokenDetails.AudioTokens, 0),
+			ImageTokens:     max(usage.OutputTokenDetails.ImageTokens, 0),
+			ReasoningTokens: max(usage.OutputTokenDetails.ReasoningTokens, 0),
+		},
+	}
+	if sanitized.TotalTokens == 0 && (sanitized.InputTokens > 0 || sanitized.OutputTokens > 0) {
+		sanitized.TotalTokens = sanitized.InputTokens + sanitized.OutputTokens
+	}
+	return sanitized
+}
+
+func realtimeUsageToBillingUsage(usage dto.RealtimeUsage) *dto.Usage {
+	return &dto.Usage{
+		PromptTokens:           usage.InputTokens,
+		CompletionTokens:       usage.OutputTokens,
+		TotalTokens:            usage.TotalTokens,
+		PromptTokensDetails:    usage.InputTokenDetails,
+		CompletionTokenDetails: usage.OutputTokenDetails,
+	}
+}
+
+// computeWssQuota 按与终态结算完全一致的口径计算实时 WebSocket 累计用量对应的配额，
+// 同时支持 tiered_expr（含 p/c/ai/ao/cr 等变量）与传统倍率/按次定价。
+func computeWssQuota(relayInfo *relaycommon.RelayInfo, fallbackModelName string, usage dto.RealtimeUsage) (quota int, tieredResult *billingexpr.TieredResult) {
+	if relayInfo == nil || usage.TotalTokens <= 0 {
 		return 0, nil
 	}
-	userQuota, err := model.GetUserQuota(relayInfo.UserId, false)
-	if err != nil {
-		return 0, err
+
+	var tieredUsedVars map[string]bool
+	if snap := relayInfo.TieredBillingSnapshot; snap != nil {
+		tieredUsedVars = billingexpr.UsedVarsByHash(snap.ExprString, snap.ExprHash)
+	}
+	if tieredOk, tieredQuota, tieredRes := TryTieredSettle(relayInfo, BuildTieredTokenParams(realtimeUsageToBillingUsage(usage), false, tieredUsedVars)); tieredOk {
+		return tieredQuota, tieredRes
 	}
 
-	token, err := model.GetTokenByKey(strings.TrimPrefix(relayInfo.TokenKey, "sk-"), false)
-	if err != nil {
-		return 0, err
+	billingModelName := relayInfo.GetBillingModelName()
+	if billingModelName == "" {
+		billingModelName = fallbackModelName
 	}
 
-	modelName := relayInfo.GetBillingModelName()
 	textInputTokens := usage.InputTokenDetails.TextTokens
-	textOutTokens := usage.OutputTokenDetails.TextTokens
 	audioInputTokens := usage.InputTokenDetails.AudioTokens
-	audioOutTokens := usage.OutputTokenDetails.AudioTokens
-	groupRatio := ratio_setting.GetGroupRatio(relayInfo.UsingGroup)
-	modelRatio, _, _ := ratio_setting.GetModelRatio(modelName)
-
-	autoGroup, exists := common.GetContextKey(ctx, constant.ContextKeyAutoGroup)
-	if exists {
-		groupRatio = ratio_setting.GetGroupRatio(autoGroup.(string))
-		logger.LogDebug(ctx, "final group ratio: %f", groupRatio)
-		relayInfo.UsingGroup = autoGroup.(string)
+	if textInputTokens == 0 && audioInputTokens == 0 && usage.InputTokens > 0 {
+		// 上游未返回明细时回退按输入总量计入文本输入，避免被 calculateAudioQuota 误钳位为 1 quota。
+		textInputTokens = usage.InputTokens
 	}
-
-	actualGroupRatio := groupRatio
-	userGroupRatio, ok := ratio_setting.GetGroupGroupRatio(relayInfo.UserGroup, relayInfo.UsingGroup)
-	if ok {
-		actualGroupRatio = userGroupRatio
+	textOutTokens := usage.OutputTokenDetails.TextTokens
+	audioOutTokens := usage.OutputTokenDetails.AudioTokens
+	if textOutTokens == 0 && audioOutTokens == 0 && usage.OutputTokens > 0 {
+		textOutTokens = usage.OutputTokens
 	}
 
 	quotaInfo := QuotaInfo{
@@ -131,51 +166,77 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 			TextTokens:  textOutTokens,
 			AudioTokens: audioOutTokens,
 		},
-		ModelName:  modelName,
-		UsePrice:   relayInfo.UsePrice,
-		ModelRatio: modelRatio,
-		GroupRatio: actualGroupRatio,
+		ModelName:  billingModelName,
+		UsePrice:   relayInfo.PriceData.UsePrice,
+		ModelPrice: relayInfo.PriceData.ModelPrice,
+		ModelRatio: relayInfo.PriceData.ModelRatio,
+		GroupRatio: relayInfo.PriceData.GroupRatioInfo.GroupRatio,
 	}
 
-	quota, clamp := calculateAudioQuota(quotaInfo)
+	computed, clamp := calculateAudioQuota(quotaInfo)
 	noteQuotaClamp(relayInfo, clamp)
+	return computed, nil
+}
 
-	if userQuota < quota {
-		return 0, fmt.Errorf("user quota is not enough, user quota: %s, need quota: %s", logger.FormatQuota(userQuota), logger.FormatQuota(quota))
+// PreWssConsumeQuota 按实时会话当前累计用量通过 BillingSession 原子补足预扣水位，
+// 确保与终态 PostWssConsumeQuota 共享同一预扣账本、不会双重扣费，并在余额不足时返回可读错误。
+// @param ctx 当前 Gin 请求上下文。
+// @param relayInfo 当前请求上下文（需已初始化 Billing，免费/按次模型除外）。
+// @param usage 当前连接截至目前的累计实时用量。
+// @return 累计用量对应的目标配额与错误信息（额度不足时返回带 SkipRetry 的 *types.NewAPIError）。
+func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.RealtimeUsage) (int, error) {
+	if relayInfo == nil || usage == nil {
+		return 0, errors.New("invalid relay info or usage")
+	}
+	sanitized := sanitizeRealtimeUsage(usage)
+	targetQuota, _ := computeWssQuota(relayInfo, relayInfo.UpstreamModelName, sanitized)
+	if relayInfo.PriceData.UsePrice {
+		// 按次定价模型已在 prepareMainRelayBilling 预扣全额，连接过程中不再增量补扣。
+		return targetQuota, nil
+	}
+	if relayInfo.PriceData.FreeModel || targetQuota <= 0 {
+		return 0, nil
+	}
+	if relayInfo.Billing == nil {
+		return 0, relaytypes.NewErrorWithStatusCode(
+			errors.New("billing session is not initialized"),
+			relaytypes.ErrorCodeUpdateDataError,
+			http.StatusInternalServerError,
+			relaytypes.ErrOptionWithSkipRetry(),
+		)
 	}
 
-	if !token.UnlimitedQuota && token.RemainQuota < quota {
-		return 0, fmt.Errorf("token quota is not enough, token remain quota: %s, need quota: %s", logger.FormatQuota(token.RemainQuota), logger.FormatQuota(quota))
+	// 统一经 BillingSession.ReserveBeforeSubmit 增量补扣至累计水位：
+	// 仅对 targetQuota - preConsumedQuota 正差额执行原子扣减（钱包/订阅 + 令牌），终态 Settle 只结尾差。
+	if err := relayInfo.Billing.ReserveBeforeSubmit(targetQuota); err != nil {
+		var apiErr *relaytypes.NewAPIError
+		if errors.As(err, &apiErr) {
+			if apiErr.GetErrorCode() == relaytypes.ErrorCodeInsufficientUserQuota && relayInfo.BillingSource == BillingSourceWallet {
+				userQuota, quotaErr := model.GetUserQuota(relayInfo.UserId, false)
+				if quotaErr != nil {
+					userQuota = 0
+				}
+				return 0, relaytypes.NewErrorWithStatusCode(
+					errors.New(i18n.T(ctx, i18n.MsgQuotaUserInsufficient, map[string]any{"Remaining": logger.FormatQuota(userQuota)})),
+					relaytypes.ErrorCodeInsufficientUserQuota,
+					http.StatusForbidden,
+					relaytypes.ErrOptionWithSkipRetry(),
+					relaytypes.ErrOptionWithNoRecordErrorLog(),
+				)
+			}
+			return 0, apiErr
+		}
+		return 0, relaytypes.NewErrorWithStatusCode(err, relaytypes.ErrorCodeInsufficientUserQuota, http.StatusForbidden, relaytypes.ErrOptionWithSkipRetry(), relaytypes.ErrOptionWithNoRecordErrorLog())
 	}
 
-	err = PostConsumeQuota(relayInfo, quota, 0, false)
-	if err != nil {
-		return 0, err
-	}
-	logger.LogInfo(ctx, common.LogText("realtime streaming consume quota success, quota: %d", quota))
-	return quota, nil
+	logger.LogInfo(ctx, common.LogText("realtime streaming reserve quota success, target quota: %d", targetQuota))
+	return targetQuota, nil
 }
 
 func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, modelName string,
 	usage *dto.RealtimeUsage, extraContent []*common.Message) {
-
-	var tieredResult *billingexpr.TieredResult
-	tieredOk, tieredQuota, tieredRes := TryTieredSettle(relayInfo, billingexpr.TokenParams{
-		P:   float64(usage.InputTokens),
-		C:   float64(usage.OutputTokens),
-		Len: float64(usage.InputTokens),
-	})
-	if tieredOk {
-		tieredResult = tieredRes
-	}
-
+	sanitized := sanitizeRealtimeUsage(usage)
 	useTimeSeconds := time.Now().Unix() - relayInfo.StartTime.Unix()
-	textInputTokens := usage.InputTokenDetails.TextTokens
-	textOutTokens := usage.OutputTokenDetails.TextTokens
-
-	audioInputTokens := usage.InputTokenDetails.AudioTokens
-	audioOutTokens := usage.OutputTokenDetails.AudioTokens
-
 	tokenName := ctx.GetString("token_name")
 	billingModelName := relayInfo.GetBillingModelName()
 	if billingModelName == "" {
@@ -190,28 +251,9 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 	modelPrice := relayInfo.PriceData.ModelPrice
 	usePrice := relayInfo.PriceData.UsePrice
 
-	quotaInfo := QuotaInfo{
-		InputDetails: TokenDetails{
-			TextTokens:  textInputTokens,
-			AudioTokens: audioInputTokens,
-		},
-		OutputDetails: TokenDetails{
-			TextTokens:  textOutTokens,
-			AudioTokens: audioOutTokens,
-		},
-		ModelName:  billingModelName,
-		UsePrice:   usePrice,
-		ModelRatio: modelRatio,
-		GroupRatio: groupRatio,
-	}
+	quota, tieredResult := computeWssQuota(relayInfo, billingModelName, sanitized)
 
-	quota, clamp := calculateAudioQuota(quotaInfo)
-	noteQuotaClamp(relayInfo, clamp)
-	if tieredOk {
-		quota = tieredQuota
-	}
-
-	totalTokens := usage.TotalTokens
+	totalTokens := sanitized.TotalTokens
 	var logContent []*common.Message
 	if !usePrice {
 		logContent = append(logContent, common.NewMessage("Model ratio {{model_ratio}}, completion ratio {{completion_ratio}}, audio ratio {{audio_ratio}}, audio completion ratio {{audio_completion_ratio}}, group ratio {{group_ratio}}", map[string]any{
@@ -236,33 +278,59 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		logContent = append(logContent, common.NewMessage("Possibly an upstream timeout"))
 		logger.LogError(ctx, common.LogText("total tokens is 0, cannot consume quota, userId %d, channelId %d, tokenId %d, model %s， pre-consumed quota %d",
 			relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, modelName, relayInfo.FinalPreConsumedQuota))
-	} else {
-		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, quota)
-		model.UpdateChannelUsedQuota(relayInfo.ChannelId, quota)
 	}
 
-	if err := SettleBilling(ctx, relayInfo, quota); err != nil {
-		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
+	// 先执行资金结算，再按实际结算结果更新已用统计与消费日志，
+	// 避免订阅超限等结算失败场景下统计/日志仍按未扣成功的应收额入账。
+	settledQuota := quota
+	settleErr := SettleBilling(ctx, relayInfo, quota)
+	if settleErr != nil {
+		logger.LogError(ctx, common.LogText("error settling billing: %s", settleErr.Error()))
+		if bs, ok := relayInfo.Billing.(*BillingSession); ok {
+			if bs.isFundingSettled() {
+				settledQuota = quota
+			} else {
+				settledQuota = bs.GetPreConsumedQuota()
+			}
+		} else if relayInfo.Billing != nil {
+			settledQuota = relayInfo.Billing.GetPreConsumedQuota()
+		} else {
+			settledQuota = 0
+		}
+		if totalTokens > 0 && settledQuota > 0 {
+			model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, settledQuota)
+			model.UpdateChannelUsedQuota(relayInfo.ChannelId, settledQuota)
+		}
 	} else {
+		if totalTokens > 0 {
+			model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, settledQuota)
+			model.UpdateChannelUsedQuota(relayInfo.ChannelId, settledQuota)
+		}
 		// 只有资金结算成功后才计入软额度，失败消费不能伪装成已结算。
-		RecordRelayChannelUserQuotaUsage(ctx, relayInfo, quota)
+		RecordRelayChannelUserQuotaUsage(ctx, relayInfo, settledQuota)
 	}
 
 	logModel := billingModelName
 	logContent = append(logContent, extraContent...)
-	other := GenerateWssOtherInfo(ctx, relayInfo, usage, modelRatio, groupRatio,
+	other := GenerateWssOtherInfo(ctx, relayInfo, &sanitized, modelRatio, groupRatio,
 		completionRatio.InexactFloat64(), audioRatio.InexactFloat64(), audioCompletionRatio.InexactFloat64(), modelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
 	if tieredResult != nil {
 		InjectTieredBillingInfo(other, relayInfo, tieredResult)
 	}
+	if settleErr != nil {
+		other.SetAdmin("settlement_error", settleErr.Error())
+		if settledQuota != quota {
+			other.SetAdmin("expected_quota", quota)
+		}
+	}
 	attachQuotaSaturation(ctx, relayInfo, other)
 	model.RecordConsumeLog(ctx, relayInfo.UserId, model.RecordConsumeLogParams{
 		ChannelId:        relayInfo.ChannelId,
-		PromptTokens:     usage.InputTokens,
-		CompletionTokens: usage.OutputTokens,
+		PromptTokens:     sanitized.InputTokens,
+		CompletionTokens: sanitized.OutputTokens,
 		ModelName:        logModel,
 		TokenName:        tokenName,
-		Quota:            quota,
+		Quota:            settledQuota,
 		Content:          logContent,
 		TokenId:          relayInfo.TokenId,
 		UseTimeSeconds:   int(useTimeSeconds),

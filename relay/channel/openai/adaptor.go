@@ -188,6 +188,16 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 		requestPath := info.RequestURLPath
 		if info.UsesResponsesCompactEndpoint() {
 			requestPath = "/v1/responses/compact"
+		} else if info.RelayMode == relayconstant.RelayModeRealtime && info.UpstreamModelName != "" {
+			// 渠道启用模型映射时，将实时握手 URL 查询串中的 model 同步替换为映射后的上游模型名。
+			if parsedPath, parseErr := url.Parse(requestPath); parseErr == nil {
+				query := parsedPath.Query()
+				if query.Has("model") || info.IsModelMapped {
+					query.Set("model", info.UpstreamModelName)
+					parsedPath.RawQuery = query.Encode()
+					requestPath = parsedPath.String()
+				}
+			}
 		}
 		return relaycommon.GetFullRequestURL(info.ChannelBaseUrl, requestPath, info.ChannelType), nil
 	}

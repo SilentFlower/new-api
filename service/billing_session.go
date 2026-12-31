@@ -161,7 +161,17 @@ func (s *BillingSession) needsRefundLocked() bool {
 
 // GetPreConsumedQuota 返回实际预扣的额度。
 func (s *BillingSession) GetPreConsumedQuota() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.preConsumedQuota
+}
+
+// isFundingSettled 返回资金来源（钱包或订阅）是否已提交终态结算。
+// @return 资金来源已提交时返回 true。
+func (s *BillingSession) isFundingSettled() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.fundingSettled
 }
 
 func (s *BillingSession) Reserve(targetQuota int) error {

@@ -1,6 +1,9 @@
 package dto
 
-import "github.com/QuantumNous/new-api/relaykit/types"
+import (
+	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
+	"github.com/QuantumNous/new-api/relaykit/types"
+)
 
 const (
 	RealtimeEventTypeError              = "error"
@@ -43,6 +46,43 @@ type RealtimeUsage struct {
 	OutputTokens       int                `json:"output_tokens"`
 	InputTokenDetails  InputTokenDetails  `json:"input_token_details"`
 	OutputTokenDetails OutputTokenDetails `json:"output_token_details"`
+}
+
+// UnmarshalJSON 解析实时接口用量，同时兼容 OpenAI 单数键名
+// （input_token_details / output_token_details）与阿里云百炼复数键名
+// （input_tokens_details / output_tokens_details）。
+// @param data 原始 JSON 字节流。
+// @return JSON 反序列化失败时返回错误。
+func (u *RealtimeUsage) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		TotalTokens         int                 `json:"total_tokens"`
+		InputTokens         int                 `json:"input_tokens"`
+		OutputTokens        int                 `json:"output_tokens"`
+		InputTokenDetails   *InputTokenDetails  `json:"input_token_details"`
+		OutputTokenDetails  *OutputTokenDetails `json:"output_token_details"`
+		InputTokensDetails  *InputTokenDetails  `json:"input_tokens_details"`
+		OutputTokensDetails *OutputTokenDetails `json:"output_tokens_details"`
+	}
+	if err := kitutil.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*u = RealtimeUsage{
+		TotalTokens:  raw.TotalTokens,
+		InputTokens:  raw.InputTokens,
+		OutputTokens: raw.OutputTokens,
+	}
+	// 优先保留 OpenAI 原生单数键名，缺失时回退百炼复数键名，避免明细静默归零。
+	if raw.InputTokenDetails != nil {
+		u.InputTokenDetails = *raw.InputTokenDetails
+	} else if raw.InputTokensDetails != nil {
+		u.InputTokenDetails = *raw.InputTokensDetails
+	}
+	if raw.OutputTokenDetails != nil {
+		u.OutputTokenDetails = *raw.OutputTokenDetails
+	} else if raw.OutputTokensDetails != nil {
+		u.OutputTokenDetails = *raw.OutputTokensDetails
+	}
+	return nil
 }
 
 type RealtimeSession struct {
