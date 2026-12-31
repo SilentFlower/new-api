@@ -958,6 +958,11 @@ func GetTaskPluginOptions(c *gin.Context) {
 			} else {
 				_, _, hasIcon = plugins.Icon(meta.Key)
 			}
+			models := meta.Models
+			if models == nil {
+				// 纯 Provider 插件允许省略 meta.models；输出空数组而非 JSON null，避免前端渠道选择器读取 .length 崩溃。
+				models = []string{}
+			}
 			option := gin.H{
 				"key":             meta.Key,
 				"name":            meta.Name,
@@ -967,7 +972,7 @@ func GetTaskPluginOptions(c *gin.Context) {
 				"baseUrl":         meta.BaseURL,
 				"sortPriority":    meta.SortPriority,
 				"website":         meta.Website,
-				"models":          meta.Models,
+				"models":          models,
 				"channelTypes":    meta.ChannelTypes,
 				"upstreams":       meta.Upstreams,
 				"usageSchema":     meta.UsageSchema,

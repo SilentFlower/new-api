@@ -25,8 +25,44 @@ import {
   getChannelModelOptions,
   getChannelUserConcurrency,
   getChannelUserLimitStatus,
+  getTaskPluginOptions,
   setChannelUserLimitOverride,
 } from './api'
+
+test('插件选项接口将缺失或为 null 的 models 归一化为空数组', async () => {
+  const originalGet = api.get
+  api.get = (async () => ({
+    data: {
+      success: true,
+      message: '',
+      data: [
+        {
+          key: 'bailian-audio-asr',
+          name: 'Bailian Audio ASR',
+          provider: true,
+          task: false,
+          models: null,
+        },
+        {
+          key: 'transform-only',
+          name: 'Transform Only',
+          provider: false,
+          task: false,
+          models: null,
+        },
+      ],
+    },
+  })) as typeof api.get
+
+  try {
+    const options = await getTaskPluginOptions()
+    assert.equal(options.length, 1)
+    assert.equal(options[0].key, 'bailian-audio-asr')
+    assert.deepEqual(options[0].models, [])
+  } finally {
+    api.get = originalGet
+  }
+})
 
 test('渠道模型选项使用只读精简接口', async () => {
   const originalGet = api.get

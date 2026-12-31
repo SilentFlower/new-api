@@ -581,6 +581,47 @@ export function parseTaskResult() { return {}; }
 	t.Fatal("task plugin option not found")
 }
 
+func TestGetTaskPluginOptionsSerializesEmptyModelsArrayForProviderPlugin(t *testing.T) {
+	setupTaskPluginControllerTest(t)
+	const key = "provider-no-models-probe"
+	source := `
+export const meta = {
+  apiVersion: 1, key: "provider-no-models-probe", name: "Provider No Models", version: "1.0.0", author: {name: "Test"},
+  relay: [{incoming_path: "/v1/chat/completions", upstream_path: "/v1/chat/completions", converter: "plugin"}]
+};
+export function convertRequest(ctx, req) { return { body: req.body }; }
+export function convertResponse(ctx, resp) { return { body: resp.body }; }
+export function convertStreamEvent() { return {}; }
+`
+	_, err := jsplugin.DefaultRegistry.Register(source, jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { jsplugin.DefaultRegistry.Unregister(key) })
+
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(http.MethodGet, "/api/task_plugin_options", nil)
+
+	GetTaskPluginOptions(context)
+
+	var response struct {
+		Success bool             `json:"success"`
+		Data    []map[string]any `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	require.True(t, response.Success)
+	for _, option := range response.Data {
+		if option["key"] != key {
+			continue
+		}
+		assert.Equal(t, true, option["provider"])
+		modelsVal, ok := option["models"].([]any)
+		require.True(t, ok, "provider plugin without meta.models must serialize models as JSON [] instead of null")
+		assert.Empty(t, modelsVal)
+		return
+	}
+	t.Fatalf("plugin %q missing from options", key)
+}
+
 // The bind options carry what the channel form needs from a provider plugin:
 // its channel config schema, key hint, key check, balance hooks, relay paths
 // and whether it serves the Responses WebSocket.

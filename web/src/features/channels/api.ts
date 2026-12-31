@@ -152,9 +152,13 @@ export async function getTaskPluginOptions(): Promise<TaskPluginOption[]> {
     success: boolean
     data: TaskPluginOption[]
   }>('/api/task_plugin_options')
-  return (requireServerSuccess(response.data).data ?? []).filter(
-    (option) => option.task !== false || option.provider === true
-  )
+  return (requireServerSuccess(response.data).data ?? [])
+    .filter((option) => option.task !== false || option.provider === true)
+    .map((option) => ({
+      ...option,
+      // 兼容旧后端或未声明 meta.models 的纯 Provider 插件，避免前端读取 models.length 触发渲染崩溃。
+      models: Array.isArray(option.models) ? option.models : [],
+    }))
 }
 
 export type CodexUsageResponse = {
